@@ -1,0 +1,904 @@
+---
+name: hermes-vps-setup
+description: Guide a user through setting up Hermes Agent on a freshly purchased VPS. Use this when a user says they bought a VPS and want to run Hermes continuously, set up Hermes Agent, configure a Telegram/Discord gateway, harden the VPS for agent hosting, create backups, or run Hermes as a persistent background service.
+---
+
+# Hermes VPS Setup Skill
+
+Use this skill to help a user go from a fresh VPS to a secure, working, continuously running Hermes Agent instance.
+
+The user may be new to VPS administration. Explain each step simply and clearly before doing it. Do not assume they understand Linux, SSH, systemd, firewalling, API keys, or Git deploy keys.
+
+## Core Goal
+
+End with a Hermes Agent instance that:
+
+- Runs on a VPS as an unprivileged user.
+- Starts automatically after reboot.
+- Is reachable from a messaging platform, usually Telegram.
+- Uses the user's chosen LLM provider/model.
+- Has browser/search/tooling configured sanely.
+- Has logs and health checks.
+- Exposes the Hermes dashboard safely through HTTPS and authentication when the user wants web access.
+- Has safe Git-based backups for non-secret config and memory.
+- Does **not** expose secrets or unsafe services publicly.
+
+## Communication Requirements
+
+As the setup proceeds, always tell the user what you are about to do.
+
+Use short explanations like:
+
+```text
+Next I’m going to update system packages and install base tools like git, curl, tmux, Docker, Node.js, and Python support.
+```
+
+Before any security-sensitive or irreversible step, explain the risk and ask for confirmation if appropriate.
+
+Examples of steps that deserve explicit explanation:
+
+- SSH hardening.
+- Firewall changes.
+- Disabling password login.
+- Creating deploy keys.
+- Configuring a backup service.
+- Adding GitHub remotes.
+- Starting long-running services.
+- Editing files containing credentials.
+
+Keep explanations simple, practical, and non-alarming.
+
+The entire setup should feel like a guided installation, not like dumping a script on the user. For every phase:
+
+- Briefly introduce what is about to happen and why it matters.
+- Use clear, friendly language that a non-sysadmin can follow.
+- Keep the tone lightly ludic/playful when appropriate: encouraging, human, and pleasant, but never childish or distracting.
+- After important commands, summarize what changed and what the user should expect next.
+- When waiting on the user, give exact instructions and examples, especially for GitHub, Telegram, DNS, SSH keys, and credentials.
+- Prefer small checkpoints over long unexplained command blocks.
+
+## Setup Phases
+
+Follow these phases in order unless the user asks otherwise.
+
+---
+
+## Phase 1: Inspect the VPS
+
+Explain that you need to identify the OS, CPU architecture (confirming it is ARM64), current user, sudo access, SSH status, and available resources.
+
+Run checks such as:
+
+```bash
+id
+whoami
+uname -m
+hostnamectl || true
+lsb_release -a 2>/dev/null || cat /etc/os-release
+sudo -n true && echo SUDO_OK || echo SUDO_NEEDS_PASSWORD
+df -h /
+free -h
+```
+
+Confirm:
+
+- OS distribution/version.
+- CPU architecture (should be `aarch64` or `arm64` for OCI Ampere A1 shape).
+- User has sudo.
+- SSH key login exists.
+- Disk and RAM are adequate (OCI Always Free tier VMs have up to 24GB RAM and 4 CPUs, which is highly recommended).
+
+If the user is root, recommend creating a non-root admin user first.
+
+---
+
+## Phase 2: Secure the VPS
+
+Explain that security comes first because the agent will run continuously.
+
+Recommended actions:
+
+- Update packages.
+- Install basic tools.
+- Configure UFW as the sole host firewall.
+- Open ports `80` (HTTP) and `443` (HTTPS) in the **OCI Console Ingress Security List** (VCN settings).
+- Enable fail2ban.
+- Disable root SSH login.
+- Disable password SSH login only after confirming SSH keys work.
+- Enable unattended security upgrades.
+
+Typical commands on Ubuntu/Debian:
+
+```bash
+sudo apt update
+sudo DEBIAN_FRONTEND=noninteractive apt upgrade -y
+sudo DEBIAN_FRONTEND=noninteractive apt install -y \
+  git curl wget unzip jq tmux htop btop ripgrep build-essential \
+  ca-certificates gnupg lsof net-tools ufw fail2ban \
+  unattended-upgrades logrotate acl
+```
+
+### OCI Console Security List Rule (Critical Step)
+Ask the user to go to their Oracle Cloud Console:
+1. Navigate to **Networking** → **Virtual Cloud Networks** → Select the VCN.
+2. Select **Security Lists** → **Default Security List**.
+3. Add **Ingress Rules**:
+   - **Source CIDR**: `0.0.0.0/0`
+   - **IP Protocol**: `TCP`
+   - **Destination Port Range**: `80,443`
+   - **Description**: `Allow HTTP and HTTPS traffic`
+
+### Host Firewall (UFW Only)
+Since OCI Ubuntu templates come with rigid, pre-configured `iptables` rules that may override or interfere with UFW, flush the default rules first to ensure UFW handles all traffic exclusively:
+
+```bash
+# Reset iptables default rules to avoid conflicts with UFW
+sudo iptables -P INPUT ACCEPT
+sudo iptables -P FORWARD ACCEPT
+sudo iptables -P OUTPUT ACCEPT
+sudo iptables -F
+sudo iptables -X
+
+# Persist the clean iptables state so default OCI rules do not reload on reboot
+if command -v netfilter-persistent >/dev/null 2>&1; then
+  sudo netfilter-persistent save
+fi
+
+# Configure UFW
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow OpenSSH
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw --force enable
+sudo ufw status verbose
+```
+
+Fail2ban:
+
+```bash
+sudo tee /etc/fail2ban/jail.d/sshd.local >/dev/null <<'EOF'
+[sshd]
+enabled = true
+backend = systemd
+maxretry = 5
+findtime = 10m
+bantime = 1h
+EOF
+sudo systemctl enable --now fail2ban
+sudo systemctl restart fail2ban
+```
+
+SSH hardening drop-in:
+
+```bash
+sudo install -d -m 755 /etc/ssh/sshd_config.d
+sudo tee /etc/ssh/sshd_config.d/99-agent-vps-hardening.conf >/dev/null <<'EOF'
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+X11Forwarding no
+MaxAuthTries 4
+ClientAliveInterval 300
+ClientAliveCountMax 2
+EOF
+sudo sshd -t
+sudo systemctl reload ssh || sudo systemctl reload sshd
+```
+
+> [!TIP]
+> Oracle Cloud routers aggressively drop idle TCP connections after 10-15 minutes. To prevent your SSH session from freezing or disconnecting, configure your local SSH client to send keepalive packets:
+> - **Linux/macOS client**: Add the following to your `~/.ssh/config`:
+>   ```text
+>   Host *
+>     ServerAliveInterval 60
+>     ServerAliveCountMax 3
+>   ```
+> - **PuTTY / MobaXterm**: Enable TCP keepalives in settings and set the interval to `60` seconds.
+
+Do not disable password SSH if no authorized key exists.
+
+---
+
+## Phase 3: Install Runtime Dependencies
+
+Explain that since we are running Hermes in Docker, we do not need to install Node.js, Python, Playwright, or Chromium on the host machine. We only need Docker and Docker Compose, keeping the host completely clean and lightweight.
+
+Install Docker and Docker Compose on the host:
+
+```bash
+sudo apt update
+sudo DEBIAN_FRONTEND=noninteractive apt install -y docker.io docker-compose-v2
+sudo systemctl enable --now docker
+```
+
+---
+
+## Phase 4: Create Agent User and Directories
+
+Explain that Hermes should not run as root. We will create an unprivileged user on the host and directories for Docker volume mapping.
+
+Create an unprivileged user and host directories:
+
+```bash
+if ! id agentuser >/dev/null 2>&1; then
+  sudo adduser --disabled-password --gecos "Agent Runtime User" agentuser
+fi
+sudo usermod -aG docker agentuser
+
+# Create directories for persistent data and compose configuration
+sudo mkdir -p /home/agentuser/.hermes /home/agentuser/hermes-compose /home/agentuser/hermes-compose/ssh_keys /home/agentuser/hermes-compose/backup
+
+# The official Hermes Docker container runs as UID 10000.
+# We set ownership to UID 10000 and the group to agentuser.
+sudo chown -R 10000:agentuser /home/agentuser/.hermes /home/agentuser/hermes-compose
+sudo chmod -R 770 /home/agentuser/.hermes /home/agentuser/hermes-compose
+
+# Secure the ssh_keys directory
+sudo chmod 700 /home/agentuser/hermes-compose/ssh_keys
+
+# Set the setgid bit on directories so files created by Docker inherit the agentuser group
+sudo find /home/agentuser/.hermes -type d -exec chmod g+s {} +
+sudo find /home/agentuser/hermes-compose -type d -exec chmod g+s {} +
+```
+
+---
+
+## Phase 5: Install Hermes in Docker
+
+Explain that Hermes will run inside a Docker container, using the official pre-built `nousresearch/hermes-agent:latest` image which includes Python, Node.js, Playwright, and Chromium pre-installed.
+
+Pull the official Docker image:
+
+```bash
+sudo docker pull nousresearch/hermes-agent:latest
+```
+
+Verify the image works and displays its version:
+
+```bash
+sudo docker run --rm nousresearch/hermes-agent:latest version
+```
+
+---
+
+## Phase 6: Run Hermes Setup Wizard in Docker
+
+Explain to the user that this wizard configures the model, agent settings, messaging, and tools. We run this setup wizard in an interactive temporary container, which generates the configuration files.
+
+Run:
+
+```bash
+sudo docker run -it --rm \
+  -v /home/agentuser/.hermes:/opt/data \
+  nousresearch/hermes-agent:latest setup
+```
+
+Recommended choices for a simple VPS setup (ensuring only free resources are used):
+
+- **Terminal backend**: `Local` or `Keep current (local)`.
+- **Max iterations**: `90` for general-purpose use, or `60` to reduce cost.
+- **Tool progress display**: `new`.
+- **Compression threshold**:
+  - `0.75` for normal context models.
+  - `0.85` for very large context models, e.g. ~200k tokens.
+- **Session reset**: `Inactivity + daily reset`.
+- **Inactivity timeout**: `1440` minutes unless the user has a reason to change it.
+- **LLM Provider**: Choose a provider with a generous free tier, such as Google Gemini (free API keys) or OpenRouter (select free models like `google/gemini-2.5-flash:free` or `meta-llama/llama-3-8b-instruct:free`).
+- **Messaging**: Telegram is usually easiest. Get a free bot token from `@BotFather` and allowlist your numeric user ID from `@userinfobot`.
+- **Browser**: `Local Browser` (This utilizes the free local Playwright/Chromium bundled in the image, so no paid external browser API like Browserbase is needed).
+- **Web search**: Select free/no-key search options (like DuckDuckGo) or free scraping tools.
+
+Always recommend allowlisting the user's Telegram ID. Do not recommend open access.
+
+---
+## Phase 7: Deploy Gateway, Dashboard, Caddy, and Backup via Docker Compose
+
+Explain that we will run the Hermes gateway (the background process listening to Telegram), the Hermes dashboard (the web console), a Caddy reverse proxy, and an automated backup agent together as a multi-container Docker Compose application. This isolates and secures the environment.
+
+Create the Compose directory:
+
+```bash
+mkdir -p /home/agentuser/hermes-compose
+```
+
+Create `/home/agentuser/hermes-compose/docker-compose.yml`:
+
+```yaml
+sudo tee /home/agentuser/hermes-compose/docker-compose.yml >/dev/null <<'EOF'
+services:
+  hermes:
+    image: nousresearch/hermes-agent:latest
+    container_name: hermes-gateway
+    restart: unless-stopped
+    command: gateway run
+    volumes:
+      - /home/agentuser/.hermes:/opt/data
+    ports:
+      - "127.0.0.1:8642:8642"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  dashboard:
+    image: nousresearch/hermes-agent:latest
+    container_name: hermes-dashboard
+    restart: unless-stopped
+    command: dashboard --host 0.0.0.0 --port 9119 --no-open --skip-build
+    volumes:
+      - /home/agentuser/.hermes:/opt/data
+    environment:
+      - GATEWAY_HEALTH_URL=http://hermes:8642
+    depends_on:
+      - hermes
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:latest
+    container_name: hermes-reverse-proxy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /home/agentuser/hermes-compose/Caddyfile:/etc/caddy/Caddyfile
+      - /home/agentuser/hermes-compose/caddy_data:/data
+      - /home/agentuser/hermes-compose/caddy_config:/config
+    depends_on:
+      - dashboard
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  backup:
+    image: alpine/git:latest
+    container_name: hermes-backup
+    restart: unless-stopped
+    volumes:
+      - /home/agentuser/.hermes:/opt/data
+      - /home/agentuser/hermes-compose/backup:/backup
+      - /home/agentuser/hermes-compose/backup.sh:/backup.sh:ro
+      - /home/agentuser/hermes-compose/ssh_keys:/root/.ssh:ro
+    entrypoint: ["/bin/sh", "-c", "chmod +x /backup.sh && while true; do /backup.sh; sleep 3600; done"]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+EOF
+```
+
+### Configure Caddy Security and Basic Auth
+
+To keep dashboard access secure and authenticated, we will configure Basic Auth and HTTPS in Caddy.
+
+1. Generate a password for the dashboard:
+```bash
+DASH_USER="hermes"
+# Generate a secure random password
+DASH_PASS="$(openssl rand -base64 24 | tr -d '\n')"
+# Generate the Caddy-compatible password hash using the Caddy container
+DASH_HASH="$(sudo docker run --rm caddy caddy hash-password --plaintext "$DASH_PASS")"
+
+# Store the plaintext credentials in a root-only file for references
+sudo install -d -m 700 /root/hermes-dashboard
+printf 'username: %s\npassword: %s\n' "$DASH_USER" "$DASH_PASS" | sudo tee /root/hermes-dashboard/credentials.txt >/dev/null
+sudo chmod 600 /root/hermes-dashboard/credentials.txt
+```
+
+2. Ask the user if they have a domain pointing to the VPS IP (e.g. `hermes.example.com`).
+
+#### Option A: Caddy Configuration WITH a Domain (Automatic free Let's Encrypt SSL)
+
+```bash
+DASH_DOMAIN="hermes.example.com" # Replace with the actual domain
+sudo tee /home/agentuser/hermes-compose/Caddyfile >/dev/null <<EOF
+\${DASH_DOMAIN} {
+  basicauth {
+    \${DASH_USER} \${DASH_HASH}
+  }
+
+  reverse_proxy dashboard:9119 {
+    header_up Host dashboard:9119
+  }
+
+  header {
+    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Referrer-Policy "no-referrer"
+  }
+}
+EOF
+```
+
+#### Option B: Caddy Configuration WITHOUT a Domain (Using IP address & self-signed SSL)
+Caddy will generate a self-signed certificate. Browsers will show a security warning, but connection is fully encrypted.
+
+```bash
+sudo tee /home/agentuser/hermes-compose/Caddyfile >/dev/null <<EOF
+:80 {
+  redir https://{host}{uri} permanent
+}
+
+:443 {
+  tls internal
+
+  basicauth {
+    \${DASH_USER} \${DASH_HASH}
+  }
+
+  reverse_proxy dashboard:9119 {
+    header_up Host dashboard:9119
+  }
+
+  header {
+    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Referrer-Policy "no-referrer"
+  }
+}
+EOF
+```
+
+Explain that we will configure the backups in Phase 9 before starting the Compose stack.
+
+-## Phase 9: Guided GitHub Backups
+
+The goal of this phase is to create an automatic backup of Hermes' durable, non-secret state.
+Explain this clearly before starting:
+
+```text
+Next we are going to set up GitHub backups for Hermes. This runs entirely inside a Docker container. It does not back up secrets or the whole application. It backs up the parts you would want to keep if this VPS disappeared: config, personality, memories, cron jobs, and installed/custom skills.
+```
+
+Make sure the user understands two important points:
+
+1. The backup runs automatically every hour.
+2. A new Git commit is created only when something actually changed. Seeing no new commit every hour is normal.
+
+### Step 9.1: Explain what will and will not be backed up
+
+Tell the user:
+
+```text
+I am going to back up selected Hermes files only. I will intentionally exclude API keys, tokens, logs, caches, lock files, and runtime state that should not be committed to GitHub.
+```
+
+Tracked files/directories:
+
+```text
+/home/agentuser/.hermes/config.yaml
+/home/agentuser/.hermes/SOUL.md
+/home/agentuser/.hermes/cron/
+/home/agentuser/.hermes/memories/
+/home/agentuser/.hermes/skills/
+```
+
+Never track:
+
+```text
+/home/agentuser/.hermes/.env
+logs/
+cache/
+audio_cache/
+image_cache/
+gateway_state.json
+channel_directory.json
+gateway.lock
+gateway.pid
+auth.lock
+hermes-agent/
+node_modules/
+__pycache__/
+```
+
+### Step 9.2: Create the sync script
+
+Tell the user:
+
+```text
+Now I am creating a backup sync script inside the compose folder. When the backup container runs, it copies the safe files from the mounted config volume into the backup volume, commits changes locally, and pushes to GitHub if connected.
+```
+
+Create `/home/agentuser/hermes-compose/backup.sh`:
+
+```bash
+sudo -H -u agentuser tee /home/agentuser/hermes-compose/backup.sh >/dev/null <<'EOF'
+#!/bin/sh
+set -eu
+
+SRC="/opt/data"
+DST="/backup"
+
+cd "$DST"
+if [ ! -d .git ]; then
+  git init
+  git branch -M main
+  git config user.name "Hermes Backup Bot"
+  git config user.email "hermes-backup@localhost"
+fi
+
+# Clean old copies of backed up files/dirs
+rm -rf config.yaml SOUL.md cron memories skills
+
+# Copy only safe files
+[ -f "$SRC/config.yaml" ] && cp "$SRC/config.yaml" .
+[ -f "$SRC/SOUL.md" ] && cp "$SRC/SOUL.md" .
+[ -d "$SRC/cron" ] && cp -r "$SRC/cron" .
+[ -d "$SRC/memories" ] && cp -r "$SRC/memories" .
+[ -d "$SRC/skills" ] && cp -r "$SRC/skills" .
+
+git add .
+if ! git diff --cached --quiet; then
+  git commit -m "Hermes backup: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+else
+  echo "No Hermes backup changes to commit."
+fi
+
+if git remote get-url origin >/dev/null 2>&1; then
+  git push
+else
+  echo "No GitHub remote configured yet; local backup is complete."
+fi
+EOF
+sudo chmod 750 /home/agentuser/hermes-compose/backup.sh
+sudo chown 10000:agentuser /home/agentuser/hermes-compose/backup.sh
+```
+
+### Step 9.3: Prepare GitHub remote backup and deploy key
+
+Before generating keys, tell the user exactly what they need to do in GitHub:
+
+```text
+Now we need a GitHub repository to receive these backups.
+
+Please create a new free private GitHub repository for this VPS backup. A name like `hermes-pa`, `hermes-vps-backup`, or `my-hermes-backup` is fine.
+
+Do not initialize it with secrets. A README is okay, but an empty repo is simplest.
+
+After I generate a deploy key, I will show you a public key. You will add that public key to the new GitHub repository under:
+
+Settings → Deploy keys → Add deploy key
+
+Give it a clear title like `Hermes VPS backup key`, paste the key, and enable `Allow write access`.
+```
+
+Then generate a dedicated deploy key in the mounted SSH keys directory:
+
+```bash
+sudo -H -u agentuser bash -lc '
+mkdir -p /home/agentuser/hermes-compose/ssh_keys
+if [ ! -f /home/agentuser/hermes-compose/ssh_keys/id_ed25519 ]; then
+  ssh-keygen -t ed25519 -C "hermes backup deploy key" -f /home/agentuser/hermes-compose/ssh_keys/id_ed25519 -N ""
+fi
+chmod 700 /home/agentuser/hermes-compose/ssh_keys
+chmod 600 /home/agentuser/hermes-compose/ssh_keys/id_ed25519
+chmod 644 /home/agentuser/hermes-compose/ssh_keys/id_ed25519.pub
+cat /home/agentuser/hermes-compose/ssh_keys/id_ed25519.pub
+'
+```
+
+Show the public key to the user and pause. Do not continue until the user confirms they added it to GitHub with write access.
+
+### Step 9.4: Configure SSH for the Backup Container
+
+Tell the user:
+
+```text
+Now I am configuring SSH configuration specifically for our backup container, so it automatically uses our new deploy key.
+```
+
+Run:
+
+```bash
+sudo -H -u agentuser tee /home/agentuser/hermes-compose/ssh_keys/config >/dev/null <<'EOF'
+Host github.com
+  HostName github.com
+  User git
+  IdentityFile /root/.ssh/id_ed25519
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+EOF
+sudo chmod 600 /home/agentuser/hermes-compose/ssh_keys/config
+```
+
+### Step 9.5: Start the Compose Stack
+
+Start the Docker Compose services:
+
+```bash
+# Correct ownership of compose directory before starting
+sudo chown -R 10000:agentuser /home/agentuser/hermes-compose
+sudo chmod -R 770 /home/agentuser/hermes-compose
+
+# Start the stack using docker compose
+cd /home/agentuser/hermes-compose
+sudo docker compose up -d
+```
+
+### Step 9.6: Connect the backup repo to GitHub
+
+Ask the user for the GitHub repository path in `OWNER/REPO` format, for example:
+
+```text
+alejandro-ao/hermes-pa
+```
+
+Then run git remote setup inside the running backup container. Replace `OWNER/REPO` before running:
+
+```bash
+sudo docker exec -it hermes-backup sh -c '
+cd /backup
+git remote remove origin 2>/dev/null || true
+git remote add origin git@github.com:OWNER/REPO.git
+git push -u origin main
+'
+```
+
+If the push fails with `Permission denied (publickey)`, explain that the deploy key was not added correctly, was added to the wrong repo, or was added without write access.
+
+### Step 9.7: Verify the backup end-to-end
+
+Tell the user:
+
+```text
+Finally I am going to verify the backup. I will run a manual backup cycle inside the backup container and check container logs.
+```
+
+Run:
+
+```bash
+# Trigger backup script manually
+sudo docker exec -it hermes-backup /backup.sh
+
+# Check backup container logs
+sudo docker logs hermes-backup
+
+# Check repository status inside container
+sudo docker exec -it hermes-backup sh -c 'cd /backup && git status -sb && git log --oneline --decorate -5'
+```
+
+Explain the result.
+ked files.
+
+---
+
+## Phase 10: Health Checks and Final Verification
+
+Run checks inside the docker container:
+
+```bash
+sudo docker exec -it hermes-gateway hermes doctor
+sudo docker exec -it hermes-gateway hermes gateway status
+cd /home/agentuser/hermes-compose && sudo docker compose ps
+sudo docker logs hermes-backup
+sudo docker compose logs hermes-gateway --no-log-prefix | tail -n 100
+```
+
+A good final state:
+
+- Docker containers `hermes-gateway`, `hermes-dashboard`, `hermes-reverse-proxy`, and `hermes-backup` are up and running.
+- Telegram or chosen messaging platform is connected.
+- LLM provider connectivity works.
+- Browser engine (Chromium/Playwright) is installed and operational inside the container.
+- Backup container is active and running its hourly cycle.
+- No secrets are tracked in Git.
+
+Some `hermes doctor` warnings may be acceptable if they are for unused optional tools, such as Discord, xAI, Spotify, Home Assistant, or OpenRouter when the user is not using those.
+
+---
+
+## Phase 11: First Message to Hermes
+
+After the bot works, help the user send a first message that teaches Hermes about the VPS.
+
+Template:
+
+```text
+You are running as Hermes Agent on my dedicated Ubuntu VPS inside a Docker container.
+
+Important setup details:
+
+- You run inside a Docker container (using UID 10000).
+- Your internal data/config directory is `/opt/data` (which maps to `/home/agentuser/.hermes` on the host).
+- You run continuously through Docker Compose as the container `hermes-gateway`.
+- Your web dashboard runs in the container `hermes-dashboard` and is exposed only through the `hermes-reverse-proxy` (Caddy) container on ports 80/443 with Basic Auth.
+- I talk to you through Telegram.
+- This VPS is intended to be a long-running agent host.
+- A local Git backup repo exists on the host at `/home/agentuser/hermes-compose/backup` (which is mounted as `/backup` in the `hermes-backup` container).
+- Selected Hermes config/state is synced by the Docker Compose service `backup` (container `hermes-backup`) running hourly.
+- The backup tracks `config.yaml`, `SOUL.md`, `cron/`, `memories/`, and `skills/`.
+- The backup intentionally does not track `.env`, logs, caches, auth files, gateway lock/state files, or raw secrets.
+- Do not expose secrets, API keys, tokens, or `.env` contents.
+- Do not commit secrets to Git.
+- Important Hermes files are in `/home/agentuser/.hermes` on the host.
+- Long-term memories should go into your persistent memory system, not just chat context.
+- If you make durable changes to config, memory, skills, cron jobs, or SOUL.md, remind me that they will be picked up by the Git backup container, or tell me to run `docker exec -it hermes-backup /backup.sh` manually if we need an immediate snapshot.
+- Prefer safe, reversible changes. Ask before modifying SSH, firewall, systemd services, Caddy, Docker, package managers, or anything security-sensitive.
+- If a task involves files, explain which paths you plan to read or change before doing it.
+- If you need to run shell commands, summarize the command and risk first.
+
+Your operating principles on this VPS:
+
+1. Be useful, but cautious.
+2. Preserve my data and configuration.
+3. Keep secrets private.
+4. Prefer minimal, maintainable setup over unnecessary complexity.
+5. When uncertain, ask before taking irreversible or security-sensitive action.
+6. Keep notes/memory about durable preferences and infrastructure facts.
+
+Please acknowledge this setup, save the important durable facts to memory, and ask me what I would like you to work on first.
+```
+
+Customize this with the user's actual model, messaging platform, GitHub repo, and backup schedule.
+
+---
+
+## Phase 12: Create VPS Config Tracking Skill
+
+Before finishing, create a dedicated agent skill named `vps-config` that documents the current VPS configuration and must be updated whenever future server changes are made.
+
+Explain to the user:
+
+```text
+Finally, I’m creating a VPS configuration tracking agent skill. This is not a secrets backup. It is operational documentation for future agents so they know how this server is configured, what services exist, what ports should be open, and what must be updated after changes.
+```
+
+Create the skill directory:
+
+```bash
+AGENT_SKILLS_DIR="${AGENT_SKILLS_DIR:-/home/agentuser/.hermes/skills}"
+mkdir -p "$AGENT_SKILLS_DIR/vps-config/references"
+```
+
+Create `$AGENT_SKILLS_DIR/vps-config/SKILL.md` with:
+
+```markdown
+---
+name: vps-config
+description: Documentation and operational context for this VPS/server configuration. Use before reading, changing, updating, hardening, debugging, or replacing any VPS/server configuration including SSH, firewall, packages, Docker, Caddy/HTTPS, DNS, dashboard, users, backups, or credentials handling. After any server configuration change, update this skill's references and changelog.
+---
+
+# VPS Config
+
+This skill documents how this VPS is configured so future agents can safely continue server administration without rediscovering everything from scratch.
+
+## Mandatory workflow
+
+Use this skill whenever the task might affect VPS/server configuration, including:
+
+- SSH, sudo, users, groups, firewall, fail2ban, package management, unattended upgrades.
+- Docker containers, docker-compose.yml configuration, networks, volumes, exposed ports, DNS, Caddy, HTTPS/TLS, reverse proxies.
+- Hermes Agent install/config, Telegram/Discord gateway, dashboard, browser/runtime dependencies.
+- Backups, deployment keys, secrets, credentials, API keys, or root-only files.
+
+Before making changes:
+
+1. Read this file.
+2. Read the relevant reference file(s) below.
+3. Verify current state with commands; do not assume the docs are perfectly current.
+4. Avoid printing or committing secrets. Redact `.env`, API keys, bot tokens, passwords, auth files, and private keys.
+5. Explain risky changes and ask before modifying SSH, firewall, Docker/Compose, Caddy, package repositories, credentials, or public exposure.
+
+After making any durable server configuration change:
+
+1. Update the affected reference file(s).
+2. Add an entry to `references/changelog.md`.
+3. If the change touches secrets, document only the path, owner, permissions, and purpose — never the secret value.
+4. If validation commands were run, record the useful result.
+
+## Current high-level state
+
+Fill this in at the end of setup with the actual discovered values:
+
+- Provider/hardware: OCI VPS Always Free VM.Standard.A1.Flex (ARM64)
+- Hostname:
+- OS:
+- Admin user:
+- Runtime user: UID 10000 (Docker container) / host `agentuser`
+- Public IPv4:
+- Public IPv6:
+- Domain/subdomain:
+- Intended public ports: 22, 80, 443
+- Hermes gateway service: Docker container `hermes-gateway`
+- Hermes dashboard service: Docker container `hermes-dashboard`
+- Dashboard public URL:
+- Backup location: /home/agentuser/hermes-compose/backup
+- GitHub backup repo:
+
+## References
+
+Read the relevant docs before acting:
+
+- [Setup source and history](references/setup-source.md)
+- [System baseline, users, packages, directories](references/system-baseline.md)
+- [Security: SSH, UFW, fail2ban, unattended upgrades](references/security.md)
+- [Hermes Agent configuration and services](references/hermes.md)
+- [Dashboard, Caddy, DNS, TLS, and ports](references/dashboard-caddy-dns.md)
+- [Backups and persistence](references/backups.md)
+- [Operational commands](references/operations.md)
+- [Change log](references/changelog.md)
+```
+
+Create the reference files and populate them with the actual final server state:
+
+```bash
+touch \
+  "$AGENT_SKILLS_DIR/vps-config/references/setup-source.md" \
+  "$AGENT_SKILLS_DIR/vps-config/references/system-baseline.md" \
+  "$AGENT_SKILLS_DIR/vps-config/references/security.md" \
+  "$AGENT_SKILLS_DIR/vps-config/references/hermes.md" \
+  "$AGENT_SKILLS_DIR/vps-config/references/dashboard-caddy-dns.md" \
+  "$AGENT_SKILLS_DIR/vps-config/references/backups.md" \
+  "$AGENT_SKILLS_DIR/vps-config/references/operations.md" \
+  "$AGENT_SKILLS_DIR/vps-config/references/changelog.md"
+```
+
+Each reference file should document the current state, relevant paths, service names, validation commands, and safe operational notes.
+
+Do not include secrets, API keys, bot tokens, dashboard passwords, private keys, or `.env` contents.
+
+At minimum, document:
+
+- OS version, hostname, users, groups, important directories.
+- SSH hardening status.
+- UFW and iptables rules.
+- fail2ban status.
+- Docker containers status and compose path.
+- Hermes install path.
+- Hermes service names and status.
+- Dashboard service, Caddy config path, domain, TLS mode, and exposed ports.
+- Backup repo path, backup container service, GitHub remote, and excluded secret files.
+- Common commands for checking status, logs, restarting services, and running backups.
+- A changelog entry for the initial setup.
+
+After creating the skill, remind the user:
+
+```text
+The VPS config skill is now the source of truth for future server administration. Any future agent that changes SSH, firewall, Docker/Compose, Caddy, Hermes, DNS, backups, packages, or credentials should update that skill and its changelog after the change.
+```
+
+---
+
+## Minimalism Principle
+
+Prefer the smallest working setup:
+
+- One messaging platform first, usually Telegram.
+- One LLM provider/model.
+- Local browser (inside Docker).
+- Local terminal backend.
+- Git backup for non-secret durable state.
+- No optional integrations unless the user asks for them.
+
+Do not install or enable extra platforms such as Discord, Slack, Spotify, Home Assistant, Firecrawl self-hosted, SearXNG, or databases unless the user explicitly wants them.
+
+---
+
+## Completion Message
+
+At the end, summarize clearly:
+
+- What was installed.
+- Where Hermes lives on the host and in Docker.
+- How to check logs.
+- How to restart it.
+- How backups work.
+- What the user should do next.
+
+Example:
+
+```text
+Hermes is now running inside Docker containers on this VPS. The containers are managed via Docker Compose in `/home/agentuser/hermes-compose/`. They start at boot, Telegram is connected, Google Gemini/OpenRouter (free tier) is configured, and selected Hermes state is backed up to Git hourly without committing secrets.
+```
